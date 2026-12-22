@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime};
 
 use image::{Rgb, RgbImage, imageops};
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS,
@@ -15,6 +17,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts,
 };
+#[cfg(target_os = "windows")]
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::config::{ProxyMode, SortOrder, SourceCategory, hash_short, thumbs_dir, today_string};
@@ -37,8 +40,10 @@ pub struct RemoteWallpaper {
     pub thumb_path: PathBuf,
 }
 
+#[cfg(target_os = "windows")]
 struct WinHttpHandle(*mut c_void);
 
+#[cfg(target_os = "windows")]
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -49,13 +54,23 @@ impl Drop for WinHttpHandle {
     }
 }
 
+#[cfg(target_os = "windows")]
 struct SharedSession(*mut c_void);
+#[cfg(target_os = "windows")]
 unsafe impl Send for SharedSession {}
+#[cfg(target_os = "windows")]
 unsafe impl Sync for SharedSession {}
 
 static PROXY_MODE: AtomicU8 = AtomicU8::new(0); // 0=System, 1=OverseasOnly, 2=Direct
+#[cfg(target_os = "windows")]
 static SESSION_PROXY: OnceLock<SharedSession> = OnceLock::new();
+#[cfg(target_os = "windows")]
 static SESSION_DIRECT: OnceLock<SharedSession> = OnceLock::new();
+
+#[cfg(not(target_os = "windows"))]
+static AGENT_PROXY: OnceLock<ureq::Agent> = OnceLock::new();
+#[cfg(not(target_os = "windows"))]
+static AGENT_DIRECT: OnceLock<ureq::Agent> = OnceLock::new();
 
 const WINHTTP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -83,6 +98,7 @@ fn is_domestic_direct_host(host: &str) -> bool {
         .any(|d| lower == *d || lower.ends_with(&format!(".{d}")))
 }
 
+#[cfg(target_os = "windows")]
 fn get_direct_session() -> *mut c_void {
     SESSION_DIRECT
         .get_or_init(|| {
@@ -105,6 +121,7 @@ fn get_direct_session() -> *mut c_void {
         .0
 }
 
+#[cfg(target_os = "windows")]
 fn get_proxy_session() -> *mut c_void {
     SESSION_PROXY
         .get_or_init(|| {
@@ -136,6 +153,7 @@ fn get_proxy_session() -> *mut c_void {
         .0
 }
 
+#[cfg(target_os = "windows")]
 fn session_for_host(host: &str) -> Result<*mut c_void, String> {
     let h = match current_proxy_mode() {
         ProxyMode::Direct => get_direct_session(),
@@ -148,6 +166,7 @@ fn session_for_host(host: &str) -> Result<*mut c_void, String> {
     Ok(h)
 }
 
+#[cfg(target_os = "windows")]
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -194,6 +213,7 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     http_get_bytes_with_headers(url, None)
 }
 
+#[cfg(target_os = "windows")]
 pub fn http_get_bytes_with_headers(
     url: &str,
     extra_headers: Option<&str>,
@@ -315,6 +335,122 @@ pub fn http_get_bytes_with_headers(
         out.extend_from_slice(&buf[..read as usize]);
     }
     Ok(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn extract_url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn encode_full_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some(slash) = rest.find('/') {
+            let (host, path_and_query) = rest.split_at(slash);
+            return format!(
+                "{scheme}://{host}{}",
+                percent_encode_url_path(path_and_query)
+            );
+        }
+    }
+    url.to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<ureq::Proxy> {
+    let output = std::process::Command::new("scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut http_enabled = false;
+    let mut host = None::<String>;
+    let mut port = None::<String>;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "HTTPEnable" => http_enabled = val == "1",
+                "HTTPProxy" => host = Some(val.to_string()),
+                "HTTPPort" => port = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    if http_enabled
+        && let (Some(h), Some(p)) = (host, port)
+        && !h.is_empty()
+        && !p.is_empty()
+    {
+        return ureq::Proxy::new(&format!("http://{h}:{p}")).ok();
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_direct_agent() -> &'static ureq::Agent {
+    AGENT_DIRECT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_global(Some(Duration::from_secs(25)))
+            .build()
+            .into()
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_proxy_agent() -> &'static ureq::Agent {
+    AGENT_PROXY.get_or_init(|| {
+        let mut proxy = ureq::Proxy::try_from_env();
+        #[cfg(target_os = "macos")]
+        if proxy.is_none() {
+            proxy = detect_macos_system_proxy();
+        }
+        ureq::Agent::config_builder()
+            .proxy(proxy)
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_global(Some(Duration::from_secs(25)))
+            .build()
+            .into()
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn http_get_bytes_with_headers(
+    url: &str,
+    extra_headers: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let encoded_url = encode_full_url(url);
+    let host = extract_url_host(&encoded_url);
+    let agent = match current_proxy_mode() {
+        ProxyMode::Direct => get_direct_agent(),
+        ProxyMode::OverseasOnly if is_domestic_direct_host(host) => get_direct_agent(),
+        _ => get_proxy_agent(),
+    };
+    let mut req = agent.get(&encoded_url).header("User-Agent", WINHTTP_UA);
+    if let Some(headers) = extra_headers {
+        for line in headers.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+    }
+    let resp = req.call().map_err(|e| format!("HTTP 请求失败: {e}"))?;
+    resp.into_body()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("读取响应数据失败: {e}"))
 }
 
 fn has_valid_image_magic(bytes: &[u8]) -> bool {

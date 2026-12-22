@@ -1,21 +1,28 @@
 # 每日壁纸 (Daily Wallpaper)
 
-轻量级 Windows 10/11 原生桌面与锁屏壁纸管理工具，基于 **Rust + GPUI 0.3.0** 与原生 Windows API 构建，无广告、关窗常驻托盘并释放显存。
+轻量级跨平台 **4K 桌面与锁屏壁纸管理工具**，基于 **Rust + GPUI 0.3.0** 构建，支持 **Windows / macOS / Linux**，无广告、零遥测，暖中性通透画廊界面。
 
-## 特性
+## 平台支持
 
-- **原生轻量**：纯 Rust + GPUI + WinHTTP / COM `IDesktopWallpaper` / WinRT `LockScreen`，无 WebView / Electron 负担。
-- **10 大图源**（可在「图源管理」中自由开关，多源聚合自动遵循启用列表）：
-  - **每日图源**：Windows 聚焦（多线程并发拉取 + 640×360 缩略图分页）、必应每日一图、NASA 影像库、向日葵实时地球（2×2 卫星切片合成）
-  - **更多图源**：Wallhaven（支持排序/分类/分页）、Unsplash 精选、彼岸图网（公开高清预览，标题可直达官网）、故宫博物院（自动解析详情页最高 4K 分辨率）、维基精选风光、多源聚合
-- **瀑布流图库**：3/4 列自适应排版、排序/分类筛选、加载更多、卡片快捷收藏 / 设桌面 / 设锁屏。
-- **多屏与锁屏**：支持所有屏幕同步 / 各屏独立壁纸、每日自动更换桌面与锁屏。
-- **收藏与过滤**：收藏夹与「不喜欢」黑名单，自动清理旧图时保护收藏与当前桌面/锁屏壁纸。
-- **外观与设置**：浅色 / 深色主题切换、分类设置页（常规 / 壁纸与显示 / 图源管理 / 存储与图库 / 关于与快捷键）、自定义保存目录与保留时长、开机静默自启。
-- **交互与快捷键**：
-  - `Ctrl + B`：设为桌面背景
-  - `Ctrl + L`：设为锁屏界面
-  - `Ctrl + S`：收藏 / 取消收藏
+| 平台 | 窗口材质 | 桌面壁纸 | 多屏独立 | 锁屏 | 开机自启 | 网络栈 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Windows 10/11** | Mica 通透 | COM `IDesktopWallpaper` | ✅ | WinRT `LockScreen` | 注册表 `Run`（常驻托盘释放显存） | 原生 `WinHTTP` 连接池 |
+| **macOS** | Blurred 磨砂 | AppleScript (`System Events`) | ✅ | 跟随桌面（Sonoma+） | `LaunchAgents` | `ureq 3`（读取 `scutil --proxy`） |
+| **Linux** | 标准窗口 | GNOME / KDE / Cinnamon / Xfce / Hyprland / Sway / `feh` / `nitrogen` | ✅ (`feh`) | GNOME / KDE | XDG `autostart` `.desktop` | `ureq 3`（读取环境变量代理） |
+
+## 核心特性
+
+- **10 大精选图源**（可在 **设置 → 图源管理** 中自由开关，「多源聚合」同步遵循启用列表）：
+  - **每日图源**：Windows 聚焦（多批次并发 + `640×360` 轻量缩略图分页）、必应每日一图、NASA 影像库、向日葵实时地球（2×2 卫星切片合成）
+  - **更多图源**：Wallhaven（排序/分类/分页）、Unsplash 精选、彼岸图网（公开高清预览，点击标题直达官网）、故宫博物院（自动解析详情页最高 4K 分辨率）、维基精选风光、多源聚合
+- **渐进式瀑布流 & 触底自动翻页**：3/4 列自适应排版、元数据返回即渲染卡片框架、后台 8 并发流式加载缩略图，滑到底部自动加载下一页。
+- **网络代理模式**：应用内一键切换 **跟随系统 / 仅海外代理 / 强制直连**。
+- **收藏、屏蔽与清理**：收藏夹与「不喜欢」黑名单，自动清理旧图时保护收藏与当前桌面/锁屏壁纸。
+- **外观与设置**：浅色 / 深色双主题（暖中性灰白/深炭灰 + 暖赤陶点缀 + 半透明磨砂层次）、自定义保存目录与保留时长。
+- **快捷键**：
+  - `Ctrl + B`（macOS: `Cmd + B`）：设为桌面背景
+  - `Ctrl + L`（macOS: `Cmd + L`）：设为锁屏界面
+  - `Ctrl + S`（macOS: `Cmd + S`）：收藏 / 取消收藏
   - `Backspace`：标记为不喜欢并切换下一张
   - `G`：切换瀑布流 / 大图预览
   - 滚轮 / 方向键：大图预览中上下切换（与桌面解耦，右键菜单设置桌面/锁屏）
@@ -24,22 +31,29 @@
 ## 构建与运行
 
 ### 环境要求
-- Windows 10 / 11
 - Rust `1.100.1`（已通过 `rust-toolchain.toml` 固定）
 
+### Linux 编译依赖（Ubuntu / Debian）
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config cmake \
+  libfontconfig1-dev libfreetype6-dev \
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libx11-xcb-dev libvulkan-dev libssl-dev
+```
+
 ### 编译
-```powershell
+```bash
 cargo build --release
 ```
 
-生成的可执行文件位于 `target/release/daily-wallpaper.exe`（已嵌入应用图标）。
+生成的可执行文件位于 `target/release/daily-wallpaper`（Windows 为 `daily-wallpaper.exe`，已嵌入图标）。
 
 ### 静默启动参数
-```powershell
-daily-wallpaper.exe --silent
+```bash
+daily-wallpaper --silent
 ```
-启动后直接驻留系统托盘，不弹出主窗口，适合配合开机自启使用。
 
-## 许可证
+## 开源协议
 
-MIT — 仅包含程序源码；壁纸内容版权归各图源及原作者所有。
+[MIT License](LICENSE) — 仅包含程序源码；壁纸内容版权归各图源及原作者所有。

@@ -22,6 +22,13 @@ use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray;
 use crate::wallpaper;
 
+#[cfg(target_os = "windows")]
+const UI_FONT: &str = "Microsoft YaHei UI";
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = "PingFang SC";
+#[cfg(all(unix, not(target_os = "macos")))]
+const UI_FONT: &str = "Noto Sans CJK SC";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Preview,
@@ -1083,8 +1090,8 @@ impl WallpaperView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control;
-        match (ctrl, key) {
+        let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        match (primary, key) {
             (true, "b") | (true, "B") => {
                 self.action_apply_preview_to_desktop(self.selected_monitor, cx);
             }
@@ -1342,7 +1349,7 @@ impl WallpaperView {
             .border_r_1()
             .border_color(p.sidebar_border)
             .px(px(14.0))
-            .pt(px(14.0))
+            .pt(px(if cfg!(target_os = "macos") { 36.0 } else { 14.0 }))
             .pb(px(10.0))
             .flex()
             .flex_col()
@@ -1682,8 +1689,9 @@ impl WallpaperView {
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
+            );
+        if !cfg!(target_os = "macos") {
+            top_bar = top_bar.child(
                 div()
                     .h(px(32.0))
                     .self_start()
@@ -1716,6 +1724,7 @@ impl WallpaperView {
                         ),
                     ),
             );
+        }
 
         // Compute responsive masonry column count (3 or 4 columns).
         let avail_w = viewport_w - if self.sidebar_collapsed { px(0.0) } else { px(300.0) };
@@ -2124,8 +2133,9 @@ impl WallpaperView {
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
+            );
+        if !cfg!(target_os = "macos") {
+            top_bar = top_bar.child(
                 div()
                     .h(px(32.0))
                     .self_start()
@@ -2156,6 +2166,7 @@ impl WallpaperView {
                         }),
                     )),
             );
+        }
 
         let nav_items = [
             (SettingsTab::General, "\u{E713}", "常规"),
@@ -2248,8 +2259,8 @@ impl WallpaperView {
                         settings_group_card(p)
                             .child(settings_row(
                                 "\u{E7E8}",
-                                "登录 Windows 时启动",
-                                "在后台待命，不打开窗口".to_string(),
+                                "登录系统时启动",
+                                "在后台静默待命，不打开窗口".to_string(),
                                 div()
                                     .id("set-autostart")
                                     .cursor_pointer()
@@ -2790,7 +2801,7 @@ impl WallpaperView {
                             .child(settings_row(
                                 "\u{E943}",
                                 "技术框架",
-                                "Rust + GPUI 0.3.0 · 原生 WinHTTP · COM IDesktopWallpaper · WinRT LockScreen".to_string(),
+                                "Rust + GPUI 0.3.0 · Windows (WinHTTP/COM/WinRT) · macOS · Linux".to_string(),
                                 div(),
                                 p,
                             ))
@@ -3021,14 +3032,15 @@ impl WallpaperView {
             );
         }
 
-        top_overlay = top_overlay
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(caption_group);
+        top_overlay = top_overlay.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
+        if !cfg!(target_os = "macos") {
+            top_overlay = top_overlay.child(caption_group);
+        }
 
         let title_text = preview_entry
             .as_ref()
@@ -3191,7 +3203,7 @@ impl Render for WallpaperView {
             .overflow_hidden()
             .flex()
             .flex_row()
-            .font_family("Microsoft YaHei UI");
+            .font_family(UI_FONT);
         if !self.sidebar_collapsed {
             root = root.child(self.render_sidebar(p, cx));
         }
@@ -3951,6 +3963,7 @@ fn compact_toggle_switch(on: bool, p: ThemePalette) -> gpui::Div {
         .child(knob)
 }
 
+#[cfg(target_os = "windows")]
 fn fluent_icon(glyph: &'static str, size: f32) -> gpui::Div {
     div()
         .font_family("Segoe Fluent Icons")
@@ -3961,6 +3974,63 @@ fn fluent_icon(glyph: &'static str, size: f32) -> gpui::Div {
         .justify_center()
         .flex_shrink_0()
         .child(glyph)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn map_unicode_icon(glyph: &'static str) -> &'static str {
+    match glyph {
+        "\u{E7F4}" => "▣",
+        "\u{EB9F}" => "◫",
+        "\u{E734}" => "☆",
+        "\u{E735}" => "★",
+        "\u{E774}" => "◎",
+        "\u{E8B9}" => "▤",
+        "\u{E722}" => "◉",
+        "\u{E80F}" => "⌂",
+        "\u{E81E}" => "◈",
+        "\u{E895}" => "⇄",
+        "\u{E72E}" => "⚿",
+        "\u{E8B7}" => "▱",
+        "\u{E71D}" => "⊞",
+        "\u{F0E2}" => "▦",
+        "\u{E8A0}" => "◧",
+        "\u{E89F}" => "◨",
+        "\u{E713}" => "⚙",
+        "\u{E72C}" => "↻",
+        "\u{E740}" => "⤢",
+        "\u{E921}" => "−",
+        "\u{E922}" => "□",
+        "\u{E923}" => "❐",
+        "\u{E8BB}" => "×",
+        "\u{E72B}" => "‹",
+        "\u{E72A}" => "›",
+        "\u{E76C}" => "›",
+        "\u{E8A7}" => "↗",
+        "\u{E73E}" => "✓",
+        "\u{E711}" => "✕",
+        "\u{E7E8}" => "⏻",
+        "\u{E7E7}" => "◫",
+        "\u{E823}" => "◷",
+        "\u{E916}" => "⏱",
+        "\u{E777}" => "↺",
+        "\u{E790}" => "◐",
+        "\u{E74D}" => "⌫",
+        "\u{E946}" => "ⓘ",
+        "\u{E943}" => "◇",
+        other => other,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fluent_icon(glyph: &'static str, size: f32) -> gpui::Div {
+    div()
+        .text_size(px(size))
+        .line_height(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(map_unicode_icon(glyph))
 }
 
 fn header_icon_btn(

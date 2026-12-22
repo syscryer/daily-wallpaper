@@ -11,6 +11,8 @@ mod wallpaper;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use gpui::point;
 use gpui::{
     App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions, px, size,
@@ -39,6 +41,7 @@ fn open_main_window(
     }
 
     let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+    #[cfg(target_os = "windows")]
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -49,6 +52,34 @@ fn open_main_window(
         window_decorations: Some(WindowDecorations::Client),
         window_min_size: Some(size(px(860.0), px(540.0))),
         window_background: WindowBackgroundAppearance::MicaBackdrop,
+        focus: true,
+        ..Default::default()
+    };
+    #[cfg(target_os = "macos")]
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("每日壁纸".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px(14.0))),
+        }),
+        window_decorations: None,
+        window_min_size: Some(size(px(860.0), px(540.0))),
+        window_background: WindowBackgroundAppearance::Blurred,
+        focus: true,
+        ..Default::default()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("每日壁纸".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        window_min_size: Some(size(px(860.0), px(540.0))),
+        window_background: WindowBackgroundAppearance::Opaque,
         focus: true,
         ..Default::default()
     };

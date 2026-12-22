@@ -1,8 +1,12 @@
 [package]
 name = "daily-wallpaper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
+description = "Lightweight cross-platform 4K desktop & lock-screen wallpaper manager built with Rust and GPUI"
+repository = "https://github.com/syscryer/daily-wallpaper"
+keywords = ["wallpaper", "gpui", "desktop", "4k", "rust"]
+categories = ["gui", "multimedia::images"]
 
 [dependencies]
 gpui = "0.3.0"
@@ -12,6 +16,8 @@ serde_json = "1"
 flume = "0.11"
 chrono = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -28,7 +34,10 @@ windows = { version = "0.62", features = [
     "System_UserProfile",
 ] }
 
-[build-dependencies]
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+ureq = "3"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0.12"
 
 [profile.release]

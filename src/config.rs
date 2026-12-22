@@ -254,7 +254,7 @@ impl Default for AppConfig {
             auto_daily: true,
             lock_auto: false,
             autostart: false,
-            close_to_tray: true,
+            close_to_tray: cfg!(target_os = "windows"),
             check_interval_mins: 30,
             retention_days: 14,
             storage_dir: String::new(),
@@ -373,11 +373,32 @@ impl AppState {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("DailyWallpaper")
+}
+
+#[cfg(target_os = "macos")]
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("DailyWallpaper")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn data_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("daily-wallpaper");
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local").join("share").join("daily-wallpaper"))
+        .unwrap_or_else(|| PathBuf::from(".").join("daily-wallpaper"))
 }
 
 pub fn default_images_dir() -> PathBuf {
