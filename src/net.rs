@@ -2,19 +2,22 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime};
 
 use image::{Rgb, RgbImage, imageops};
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
-    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::config::{SortOrder, SourceCategory, hash_short, thumbs_dir, today_string};
+use crate::config::{ProxyMode, SortOrder, SourceCategory, hash_short, thumbs_dir, today_string};
 
 const MIN_IMAGE_BYTES: u64 = 32_768;
 const MIN_THUMB_BYTES: u64 = 2_048;
@@ -44,6 +47,105 @@ impl Drop for WinHttpHandle {
             }
         }
     }
+}
+
+struct SharedSession(*mut c_void);
+unsafe impl Send for SharedSession {}
+unsafe impl Sync for SharedSession {}
+
+static PROXY_MODE: AtomicU8 = AtomicU8::new(0); // 0=System, 1=OverseasOnly, 2=Direct
+static SESSION_PROXY: OnceLock<SharedSession> = OnceLock::new();
+static SESSION_DIRECT: OnceLock<SharedSession> = OnceLock::new();
+
+const WINHTTP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+pub fn set_proxy_mode(mode: ProxyMode) {
+    let v = match mode {
+        ProxyMode::System => 0,
+        ProxyMode::OverseasOnly => 1,
+        ProxyMode::Direct => 2,
+    };
+    PROXY_MODE.store(v, Ordering::Relaxed);
+}
+
+fn current_proxy_mode() -> ProxyMode {
+    match PROXY_MODE.load(Ordering::Relaxed) {
+        1 => ProxyMode::OverseasOnly,
+        2 => ProxyMode::Direct,
+        _ => ProxyMode::System,
+    }
+}
+
+fn is_domestic_direct_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    ["bing.com", "dpm.org.cn", "netbian.com", "hitokoto.cn"]
+        .iter()
+        .any(|d| lower == *d || lower.ends_with(&format!(".{d}")))
+}
+
+fn get_direct_session() -> *mut c_void {
+    SESSION_DIRECT
+        .get_or_init(|| {
+            let ua = to_wide_null(WINHTTP_UA);
+            let h = unsafe {
+                let h = WinHttpOpen(
+                    PCWSTR(ua.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                );
+                if !h.is_null() {
+                    let _ = WinHttpSetTimeouts(h, 8_000, 8_000, 12_000, 20_000);
+                }
+                h
+            };
+            SharedSession(h)
+        })
+        .0
+}
+
+fn get_proxy_session() -> *mut c_void {
+    SESSION_PROXY
+        .get_or_init(|| {
+            let ua = to_wide_null(WINHTTP_UA);
+            let h = unsafe {
+                let mut h = WinHttpOpen(
+                    PCWSTR(ua.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                );
+                if h.is_null() {
+                    h = WinHttpOpen(
+                        PCWSTR(ua.as_ptr()),
+                        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        0,
+                    );
+                }
+                if !h.is_null() {
+                    let _ = WinHttpSetTimeouts(h, 8_000, 8_000, 12_000, 20_000);
+                }
+                h
+            };
+            SharedSession(h)
+        })
+        .0
+}
+
+fn session_for_host(host: &str) -> Result<*mut c_void, String> {
+    let h = match current_proxy_mode() {
+        ProxyMode::Direct => get_direct_session(),
+        ProxyMode::OverseasOnly if is_domestic_direct_host(host) => get_direct_session(),
+        _ => get_proxy_session(),
+    };
+    if h.is_null() {
+        return Err("WinHttpOpen 初始化失败".to_string());
+    }
+    Ok(h)
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -128,38 +230,10 @@ pub fn http_get_bytes_with_headers(
     }
     let object_name = percent_encode_url_path(&object_name);
 
-    let user_agent = to_wide_null(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    );
-    let session = unsafe {
-        let mut h = WinHttpOpen(
-            PCWSTR(user_agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if h.is_null() {
-            h = WinHttpOpen(
-                PCWSTR(user_agent.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            );
-        }
-        WinHttpHandle(h)
-    };
-    if session.0.is_null() {
-        return Err("WinHttpOpen 初始化失败".to_string());
-    }
-
-    unsafe {
-        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 20_000);
-    }
+    let session = session_for_host(&host)?;
 
     let host_wide = to_wide_null(&host);
-    let conn = unsafe { WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_wide.as_ptr()), uc.nPort, 0)) };
+    let conn = unsafe { WinHttpHandle(WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), uc.nPort, 0)) };
     if conn.0.is_null() {
         return Err(format!("连接 {host} 失败"));
     }

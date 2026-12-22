@@ -197,6 +197,24 @@ impl PreviewFit {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyMode {
+    #[default]
+    System,
+    OverseasOnly,
+    Direct,
+}
+
+impl ProxyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::OverseasOnly => "仅海外代理",
+            Self::Direct => "强制直连",
+        }
+    }
+}
+
 fn default_enabled_sources() -> Vec<SourceMode> {
     SourceMode::ALL.to_vec()
 }
@@ -218,6 +236,7 @@ pub struct AppConfig {
     pub check_interval_mins: u32,
     pub retention_days: u32,
     pub storage_dir: String,
+    pub proxy_mode: ProxyMode,
     #[serde(default = "default_enabled_sources")]
     pub enabled_sources: Vec<SourceMode>,
 }
@@ -239,6 +258,7 @@ impl Default for AppConfig {
             check_interval_mins: 30,
             retention_days: 14,
             storage_dir: String::new(),
+            proxy_mode: ProxyMode::System,
             enabled_sources: default_enabled_sources(),
         }
     }

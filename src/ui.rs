@@ -1,20 +1,22 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
-    WindowControlArea, div, hsla, img, point, px, rgb, rgba,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, WindowControlArea, div, hsla, img, point, px, rgb, rgba,
 };
 
 use crate::config::{
-    AppConfig, AppState, MultiMonitorMode, PreviewFit, SortOrder, SourceCategory, SourceMode,
-    WallpaperEntry, cache_stats, clear_thumbs_cache, clear_unused_cache, data_dir,
+    AppConfig, AppState, MultiMonitorMode, PreviewFit, ProxyMode, SortOrder, SourceCategory,
+    SourceMode, WallpaperEntry, cache_stats, clear_thumbs_cache, clear_unused_cache, data_dir,
     default_images_dir, effective_images_dir, save_config, save_state, thumbs_dir,
 };
-use crate::net::fetch_hitokoto;
+use crate::net::{fetch_hitokoto, set_proxy_mode};
 use crate::service;
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray;
@@ -62,6 +64,11 @@ pub struct WallpaperView {
     gallery_items: Vec<WallpaperEntry>,
     gallery_page: u32,
     gallery_loading: bool,
+    gallery_exhausted: bool,
+    gallery_gen: Arc<AtomicU64>,
+    thumbs_pending: usize,
+    wf_scroll_handle: ScrollHandle,
+    last_auto_load: Option<Instant>,
     hitokoto: String,
     cache_count: usize,
     cache_bytes: u64,
@@ -121,6 +128,11 @@ impl WallpaperView {
             gallery_items: Vec::new(),
             gallery_page: 1,
             gallery_loading: false,
+            gallery_exhausted: false,
+            gallery_gen: Arc::new(AtomicU64::new(0)),
+            thumbs_pending: 0,
+            wf_scroll_handle: ScrollHandle::new(),
+            last_auto_load: None,
             hitokoto: "我有所念人，隔在远远乡。".to_string(),
             cache_count,
             cache_bytes,
@@ -288,7 +300,11 @@ impl WallpaperView {
 
         match filter {
             GalleryFilter::LocalLibrary => {
+                self.gallery_gen.fetch_add(1, Ordering::Relaxed);
                 self.gallery_loading = false;
+                self.gallery_exhausted = false;
+                self.thumbs_pending = 0;
+                self.wf_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                 self.gallery_items = self.state.history.clone();
                 self.status = format!("本地图库：共 {} 张壁纸", self.gallery_items.len());
                 self.status_is_error = false;
@@ -296,7 +312,11 @@ impl WallpaperView {
                 return;
             }
             GalleryFilter::Favorites => {
+                self.gallery_gen.fetch_add(1, Ordering::Relaxed);
                 self.gallery_loading = false;
+                self.gallery_exhausted = false;
+                self.thumbs_pending = 0;
+                self.wf_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                 self.gallery_items = self.state.favorites.clone();
                 self.status = format!("我的收藏：共 {} 张壁纸", self.gallery_items.len());
                 self.status_is_error = false;
@@ -304,20 +324,27 @@ impl WallpaperView {
                 return;
             }
             GalleryFilter::Online(src) => {
-                if self.gallery_loading {
+                if !reset && self.gallery_loading {
                     return;
                 }
+                let req_gen = self.gallery_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 if reset {
                     self.gallery_page = 1;
                     self.gallery_items.clear();
+                    self.gallery_exhausted = false;
+                    self.last_auto_load = None;
+                    self.thumbs_pending = 0;
+                    self.wf_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                 } else {
                     self.gallery_page += 1;
+                    self.last_auto_load = Some(Instant::now());
                 }
                 let page = self.gallery_page;
                 let cfg = self.config.clone();
                 let sort = cfg.sort_order;
                 let cat = cfg.category;
                 let disliked = self.state.disliked.clone();
+                let gen_arc = Arc::clone(&self.gallery_gen);
                 self.gallery_loading = true;
                 self.status = format!("正在加载 {} 第 {page} 页…", src.label());
                 self.status_is_error = false;
@@ -327,22 +354,26 @@ impl WallpaperView {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            service::fetch_gallery_page(&cfg, src, sort, cat, page, &disliked)
+                            service::fetch_gallery_meta(&cfg, src, sort, cat, page, &disliked)
                         })
                         .await;
+
+                    let mut missing: Vec<WallpaperEntry> = Vec::new();
+                    let mut stale = false;
                     let _ = this.update(cx, |view, cx| {
-                        view.gallery_loading = false;
-                        // Discard if user switched filter meanwhile.
-                        if view.gallery_filter != GalleryFilter::Online(src) {
-                            cx.notify();
+                        if view.gallery_gen.load(Ordering::Relaxed) != req_gen {
+                            stale = true;
                             return;
                         }
+                        view.gallery_loading = false;
                         match result {
                             Ok(items) => {
-                                let added = items.len();
-                                if reset {
+                                let added = if reset {
+                                    let n = items.len();
                                     view.gallery_items = items;
+                                    n
                                 } else {
+                                    let mut newly_added = 0usize;
                                     for item in items {
                                         if !view
                                             .gallery_items
@@ -350,32 +381,149 @@ impl WallpaperView {
                                             .any(|e| e.image_url == item.image_url)
                                         {
                                             view.gallery_items.push(item);
+                                            newly_added += 1;
                                         }
                                     }
-                                }
-                                view.status = format!(
-                                    "{}：已加载 {} 张（共 {} 张）",
-                                    src.label(),
-                                    added,
-                                    view.gallery_items.len()
-                                );
+                                    if newly_added == 0 {
+                                        view.gallery_exhausted = true;
+                                    }
+                                    newly_added
+                                };
+                                missing = view
+                                    .gallery_items
+                                    .iter()
+                                    .filter(|e| {
+                                        !e.thumb_path.is_empty()
+                                            && !e.thumb_url.is_empty()
+                                            && !PathBuf::from(&e.thumb_path).is_file()
+                                    })
+                                    .cloned()
+                                    .collect();
+                                view.thumbs_pending = missing.len();
+                                view.status = if missing.is_empty() {
+                                    format!(
+                                        "{}：已加载 {} 张（共 {} 张）",
+                                        src.label(),
+                                        added,
+                                        view.gallery_items.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "{}：已加载 {} 张，缩略图载入中 (0/{})…",
+                                        src.label(),
+                                        added,
+                                        missing.len()
+                                    )
+                                };
                                 view.status_is_error = false;
-                                view.refresh_cache_stats();
                             }
                             Err(e) => {
                                 if !reset && view.gallery_page > 1 {
                                     view.gallery_page -= 1;
                                 }
+                                view.thumbs_pending = 0;
                                 view.status = e;
                                 view.status_is_error = true;
                             }
                         }
                         cx.notify();
                     });
+
+                    if stale || missing.is_empty() {
+                        return;
+                    }
+
+                    let total_missing = missing.len();
+                    let worker_count = total_missing.min(8);
+                    let queue = Arc::new(Mutex::new(VecDeque::from(missing)));
+                    let (tx, rx) = flume::unbounded::<()>();
+                    let gen_worker = Arc::clone(&gen_arc);
+                    std::thread::spawn(move || {
+                        std::thread::scope(|s| {
+                            for _ in 0..worker_count {
+                                let q = Arc::clone(&queue);
+                                let tx = tx.clone();
+                                let g = Arc::clone(&gen_worker);
+                                s.spawn(move || {
+                                    loop {
+                                        if g.load(Ordering::Relaxed) != req_gen {
+                                            break;
+                                        }
+                                        let entry = {
+                                            let Ok(mut guard) = q.lock() else {
+                                                break;
+                                            };
+                                            guard.pop_front()
+                                        };
+                                        let Some(entry) = entry else {
+                                            break;
+                                        };
+                                        let _ = service::download_entry_thumb(&entry);
+                                        let _ = tx.send(());
+                                    }
+                                });
+                            }
+                        });
+                        drop(tx);
+                    });
+
+                    let mut done = 0usize;
+                    while rx.recv_async().await.is_ok() {
+                        done += 1;
+                        let mut cancelled = false;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.gallery_gen.load(Ordering::Relaxed) != req_gen {
+                                cancelled = true;
+                                return;
+                            }
+                            view.thumbs_pending = total_missing.saturating_sub(done);
+                            view.status = format!(
+                                "{}：缩略图载入中 ({done}/{total_missing})…",
+                                src.label()
+                            );
+                            cx.notify();
+                        });
+                        if cancelled {
+                            return;
+                        }
+                    }
+
+                    let _ = this.update(cx, |view, cx| {
+                        if view.gallery_gen.load(Ordering::Relaxed) != req_gen {
+                            return;
+                        }
+                        view.thumbs_pending = 0;
+                        view.status =
+                            format!("{}：共 {} 张", src.label(), view.gallery_items.len());
+                        view.refresh_cache_stats();
+                        cx.notify();
+                    });
                 })
                 .detach();
             }
         }
+    }
+
+    fn maybe_auto_load_more(&mut self, cx: &mut Context<Self>) {
+        let can_paginate = matches!(
+            self.gallery_filter,
+            GalleryFilter::Online(src) if src.supports_pagination()
+        );
+        if !can_paginate
+            || self.gallery_loading
+            || self.gallery_exhausted
+            || self.status_is_error
+            || self.gallery_items.is_empty()
+        {
+            return;
+        }
+        if let Some(prev) = self.last_auto_load
+            && prev.elapsed() < Duration::from_millis(1200)
+        {
+            return;
+        }
+        let f = self.gallery_filter;
+        self.load_gallery(f, false, cx);
     }
 
     fn action_open_entry_preview(&mut self, entry: WallpaperEntry, cx: &mut Context<Self>) {
@@ -880,10 +1028,20 @@ impl WallpaperView {
         cx.notify();
     }
 
+    fn action_set_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
+        self.config.proxy_mode = mode;
+        set_proxy_mode(mode);
+        self.persist_config();
+        self.status = format!("网络代理模式已切换为：{}", mode.label());
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn action_reset_defaults(&mut self, cx: &mut Context<Self>) {
         let exe = std::env::current_exe().unwrap_or_default();
         let _ = wallpaper::set_autostart(false, &exe);
         self.config = AppConfig::default();
+        set_proxy_mode(self.config.proxy_mode);
         self.persist_config();
         self.refresh_cache_stats();
         self.status = "已恢复全部默认设置（壁纸与收藏已保留）".to_string();
@@ -994,7 +1152,7 @@ impl WallpaperView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(5.5))
             .pr(px(2.0));
 
         // Auto desktop & lock cards
@@ -1008,24 +1166,7 @@ impl WallpaperView {
                     p,
                     false,
                 )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(if self.config.auto_daily {
-                            p.accent_soft
-                        } else {
-                            p.pill_bg
-                        })
-                        .text_size(px(10.5))
-                        .text_color(if self.config.auto_daily {
-                            p.accent
-                        } else {
-                            p.text_muted
-                        })
-                        .child(if self.config.auto_daily { "开启" } else { "关闭" }),
-                )
+                .child(compact_toggle_switch(self.config.auto_daily, p))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.context_menu = None;
                     this.action_toggle_auto_daily(cx);
@@ -1040,24 +1181,7 @@ impl WallpaperView {
                     p,
                     false,
                 )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(if self.config.lock_auto {
-                            p.accent_soft
-                        } else {
-                            p.pill_bg
-                        })
-                        .text_size(px(10.5))
-                        .text_color(if self.config.lock_auto {
-                            p.accent
-                        } else {
-                            p.text_muted
-                        })
-                        .child(if self.config.lock_auto { "开启" } else { "关闭" }),
-                )
+                .child(compact_toggle_switch(self.config.lock_auto, p))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.context_menu = None;
                     this.action_toggle_lock_auto(cx);
@@ -1130,7 +1254,7 @@ impl WallpaperView {
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(p.accent)
+                                .bg(p.accent_warm)
                         } else {
                             div()
                         })
@@ -1176,7 +1300,7 @@ impl WallpaperView {
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(p.accent)
+                                .bg(p.accent_warm)
                         } else {
                             div()
                         })
@@ -1308,19 +1432,27 @@ impl WallpaperView {
                     .child(
                         div()
                             .id("hitokoto-line")
+                            .pt(px(2.0))
+                            .pb(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.0))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.refresh_hitokoto(cx);
                             }))
                             .child(
                                 div()
-                                    .text_color(p.accent)
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(p.pill_bg)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
                                     .flex_shrink_0()
-                                    .child("拾光一言"),
+                                    .child("一言"),
                             )
                             .child(
                                 div()
@@ -1343,10 +1475,28 @@ impl WallpaperView {
                     .child(
                         div()
                             .px(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(status_color)
-                            .truncate()
-                            .child(SharedString::from(self.status.clone())),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if self.status_is_error {
+                                        p.danger
+                                    } else {
+                                        p.toggle_off
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(status_color)
+                                    .truncate()
+                                    .child(SharedString::from(self.status.clone())),
+                            ),
                     )
                     .child(
                         div()
@@ -1367,11 +1517,11 @@ impl WallpaperView {
                             .gap(px(9.0))
                             .text_size(px(12.5))
                             .font_weight(if in_settings {
-                                FontWeight::MEDIUM
+                                FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if in_settings { p.accent } else { p.text_primary })
+                            .text_color(p.text_primary)
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.context_menu = None;
                                 if this.active_page == ActivePage::Settings {
@@ -1681,24 +1831,24 @@ impl WallpaperView {
                         .min_w(px(0.0))
                         .h(px(card_h))
                         .relative()
-                        .rounded(px(10.0))
+                        .rounded(px(12.0))
                         .overflow_hidden()
                         .bg(p.card_solid)
                         .border_1()
                         .border_color(if is_desk {
-                            p.accent
+                            p.accent_warm
                         } else {
                             p.card_border
                         })
                         .shadow(vec![BoxShadow {
-                            color: hsla(0.0, 0.0, 0.0, if p.is_dark { 0.28 } else { 0.08 }),
+                            color: hsla(0.0, 0.0, 0.0, if p.is_dark { 0.22 } else { 0.06 }),
                             offset: point(px(0.0), px(2.0)),
-                            blur_radius: px(8.0),
+                            blur_radius: px(6.0),
                             spread_radius: px(0.0),
                             inset: false,
                         }])
                         .cursor_pointer()
-                        .hover(|s| s.border_color(p.accent))
+                        .hover(|s| s.border_color(p.card_border_active))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.action_open_entry_preview(item_open.clone(), cx);
                         }));
@@ -1709,19 +1859,28 @@ impl WallpaperView {
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .rounded(px(9.0))
+                                .rounded(px(11.0))
                                 .object_fit(ObjectFit::Cover),
                         );
                     } else {
-                        card = card.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(p.text_muted)
-                                .child(fluent_icon("\u{EB9F}", 22.0)),
-                        );
+                        let mut placeholder = div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_color(p.text_muted)
+                            .child(fluent_icon("\u{EB9F}", 22.0));
+                        if self.thumbs_pending > 0 {
+                            placeholder = placeholder.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child("载入中…"),
+                            );
+                        }
+                        card = card.child(placeholder);
                     }
 
                     // Bottom dark translucent scrim with title + quick actions
@@ -1731,10 +1890,10 @@ impl WallpaperView {
                             .bottom_0()
                             .left_0()
                             .right_0()
-                            .rounded_b(px(9.0))
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .bg(rgba(0x0F172AA8))
+                            .rounded_b(px(11.0))
+                            .px(px(11.0))
+                            .py(px(7.5))
+                            .bg(rgba(0x1414189E))
                             .flex()
                             .items_end()
                             .justify_between()
@@ -1783,7 +1942,7 @@ impl WallpaperView {
                                         card_quick_btn(
                                             ("wf-desk", idx),
                                             "\u{E7F4}",
-                                            if is_desk { rgb(0x60A5FA) } else { rgb(0xFFFFFF) },
+                                            if is_desk { rgb(0xF59E0B) } else { rgb(0xFFFFFF) },
                                         )
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             cx.stop_propagation();
@@ -1798,7 +1957,7 @@ impl WallpaperView {
                                         card_quick_btn(
                                             ("wf-lock", idx),
                                             "\u{E72E}",
-                                            if is_lock { rgb(0x60A5FA) } else { rgb(0xFFFFFF) },
+                                            if is_lock { rgb(0xF59E0B) } else { rgb(0xFFFFFF) },
                                         )
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             cx.stop_propagation();
@@ -1815,31 +1974,53 @@ impl WallpaperView {
             scroll_inner = scroll_inner.child(masonry);
 
             if supports_more {
+                let footer = if self.gallery_loading {
+                    div()
+                        .px(px(18.0))
+                        .py(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(p.card_solid)
+                        .border_1()
+                        .border_color(p.card_border)
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("正在自动加载更多…")
+                        .into_any_element()
+                } else if self.gallery_exhausted {
+                    div()
+                        .px(px(18.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("已加载全部壁纸")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("wf-load-more")
+                        .px(px(20.0))
+                        .py(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(p.card_solid)
+                        .border_1()
+                        .border_color(p.card_border)
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(p.accent).text_color(p.accent))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            let f = this.gallery_filter;
+                            this.load_gallery(f, false, cx);
+                        }))
+                        .child("下滑自动加载 · 点击立即加载更多")
+                        .into_any_element()
+                };
                 scroll_inner = scroll_inner.child(
-                    div().w_full().py(px(8.0)).flex().justify_center().child(
-                        div()
-                            .id("wf-load-more")
-                            .px(px(22.0))
-                            .py(px(9.0))
-                            .rounded(px(999.0))
-                            .bg(p.card_solid)
-                            .border_1()
-                            .border_color(p.card_border)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(p.accent).text_color(p.accent))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                let f = this.gallery_filter;
-                                this.load_gallery(f, false, cx);
-                            }))
-                            .child(if self.gallery_loading {
-                                "加载中…"
-                            } else {
-                                "加载更多"
-                            }),
-                    ),
+                    div()
+                        .w_full()
+                        .py(px(10.0))
+                        .flex()
+                        .justify_center()
+                        .child(footer),
                 );
             }
         }
@@ -1856,6 +2037,18 @@ impl WallpaperView {
             .child(
                 div()
                     .id("wf-scroll")
+                    .track_scroll(&self.wf_scroll_handle)
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                        let dy = event.delta.pixel_delta(px(36.0)).y;
+                        if dy >= px(0.0) {
+                            return;
+                        }
+                        let max_y = this.wf_scroll_handle.max_offset().y;
+                        let scrolled_y = -this.wf_scroll_handle.offset().y + (-dy);
+                        if (max_y - scrolled_y) <= px(260.0) {
+                            this.maybe_auto_load_more(cx);
+                        }
+                    }))
                     .flex_1()
                     .w_full()
                     .min_w(px(0.0))
@@ -2162,6 +2355,56 @@ impl WallpaperView {
                                     ),
                                 p,
                             )),
+                    )
+                    .child(settings_section_title("网络代理", p))
+                    .child(
+                        settings_group_card(p).child(settings_row(
+                            "\u{E774}",
+                            "代理模式",
+                            "直连跳过系统代理；仅海外代理对必应/故宫/彼岸直连，其余走系统代理"
+                                .to_string(),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .p(px(3.0))
+                                .rounded(px(8.0))
+                                .bg(p.seg_track)
+                                .child(
+                                    seg_pill(
+                                        "proxy-sys",
+                                        "跟随系统",
+                                        self.config.proxy_mode == ProxyMode::System,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.action_set_proxy_mode(ProxyMode::System, cx);
+                                    })),
+                                )
+                                .child(
+                                    seg_pill(
+                                        "proxy-overseas",
+                                        "仅海外代理",
+                                        self.config.proxy_mode == ProxyMode::OverseasOnly,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.action_set_proxy_mode(ProxyMode::OverseasOnly, cx);
+                                    })),
+                                )
+                                .child(
+                                    seg_pill(
+                                        "proxy-direct",
+                                        "强制直连",
+                                        self.config.proxy_mode == ProxyMode::Direct,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.action_set_proxy_mode(ProxyMode::Direct, cx);
+                                    })),
+                                ),
+                            p,
+                        )),
                     )
                     .child(settings_section_title("设置数据", p))
                     .child(
@@ -2711,7 +2954,12 @@ impl WallpaperView {
             .flex()
             .items_center()
             .flex_shrink_0()
-            .bg(rgba(0x00000000))
+            .bg(if over_photo {
+                p.cap_pill_bg
+            } else {
+                rgba(0x00000000)
+            })
+            .rounded_bl(px(if over_photo { 8.0 } else { 0.0 }))
             .child(caption_button("cap-min", "\u{E921}", false, over_photo, p).on_click(
                 cx.listener(|_this, _ev, window, _cx| window.minimize_window()),
             ))
@@ -2804,16 +3052,21 @@ impl WallpaperView {
                     .child(SharedString::from(title_text)),
             );
         if preview_is_desktop {
-            title_row = title_row.child(pill_badge("当前桌面", p.accent_soft, p.accent));
+            title_row = title_row.child(dot_pill_badge(
+                "当前桌面",
+                p.accent_warm,
+                p.accent_soft,
+                p.text_primary,
+            ));
         }
         if preview_is_lock {
-            title_row = title_row.child(pill_badge("锁屏", p.accent_soft, p.accent));
+            title_row = title_row.child(pill_badge("锁屏", p.accent_soft, p.text_secondary));
         }
         if preview_is_fav {
-            title_row = title_row.child(pill_badge("★ 已收藏", rgba(0xFACC1533), rgb(0xB45309)));
+            title_row = title_row.child(pill_badge("★ 已收藏", p.accent_warm_soft, p.accent_warm));
         }
         if !preview_is_desktop && !preview_is_lock && !preview_is_fav {
-            title_row = title_row.child(pill_badge("滚轮切图 · 右键操作", p.pill_bg, p.text_secondary));
+            title_row = title_row.child(pill_badge("滚轮切图 · 右键设置", p.pill_bg, p.text_muted));
         }
 
         let mut title_pill = div()
@@ -2825,15 +3078,22 @@ impl WallpaperView {
             .bg(p.glass_bg)
             .border_1()
             .border_color(p.glass_border)
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if p.is_dark { 0.36 } else { 0.14 }),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(20.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .child(title_row);
 
         if !copyright_text.is_empty() {
             title_pill = title_pill.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(p.text_secondary)
                     .truncate()
                     .child(SharedString::from(copyright_text)),
@@ -2859,7 +3119,7 @@ impl WallpaperView {
                         .px(px(11.0))
                         .py(px(7.0))
                         .rounded(px(10.0))
-                        .bg(if selected { p.accent } else { p.glass_bg })
+                        .bg(if selected { p.accent_warm } else { p.glass_bg })
                         .border_1()
                         .border_color(p.glass_border)
                         .text_size(px(12.0))
@@ -3302,12 +3562,12 @@ fn format_retention(days: u32) -> String {
 
 fn sidebar_section_label(text: &'static str, p: ThemePalette) -> gpui::Div {
     div()
-        .pt(px(6.0))
-        .pb(px(1.0))
+        .pt(px(10.0))
+        .pb(px(2.0))
         .px(px(2.0))
-        .text_size(px(11.5))
+        .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.text_secondary)
+        .text_color(p.text_muted)
         .child(text)
 }
 
@@ -3422,6 +3682,35 @@ fn pill_badge(label: &'static str, bg: gpui::Rgba, fg: gpui::Rgba) -> gpui::Div 
         .text_size(px(10.5))
         .text_color(fg)
         .flex_shrink_0()
+        .child(label)
+}
+
+fn dot_pill_badge(
+    label: &'static str,
+    dot_color: gpui::Rgba,
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+) -> gpui::Div {
+    div()
+        .px(px(7.5))
+        .py(px(1.5))
+        .rounded(px(999.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .flex_shrink_0()
+        .child(
+            div()
+                .w(px(5.0))
+                .h(px(5.0))
+                .rounded_full()
+                .bg(dot_color)
+                .flex_shrink_0(),
+        )
         .child(label)
 }
 
@@ -3563,11 +3852,15 @@ fn seg_pill(
         })
         .text_size(px(11.5))
         .font_weight(if active {
-            FontWeight::MEDIUM
+            FontWeight::SEMIBOLD
         } else {
             FontWeight::NORMAL
         })
-        .text_color(if active { p.accent } else { p.text_secondary })
+        .text_color(if active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        })
         .cursor_pointer()
         .hover(move |s| {
             if active {
@@ -3601,7 +3894,7 @@ fn settings_action_btn(
 }
 
 fn toggle_switch(on: bool, p: ThemePalette) -> gpui::Div {
-    let track_bg = if on { p.accent } else { p.toggle_off };
+    let track_bg = if on { p.accent_warm } else { p.toggle_off };
     let knob = if on {
         div()
             .w(px(14.0))
@@ -3620,6 +3913,35 @@ fn toggle_switch(on: bool, p: ThemePalette) -> gpui::Div {
     div()
         .w(px(38.0))
         .h(px(20.0))
+        .px(px(3.0))
+        .rounded_full()
+        .bg(track_bg)
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(knob)
+}
+
+fn compact_toggle_switch(on: bool, p: ThemePalette) -> gpui::Div {
+    let track_bg = if on { p.accent_warm } else { p.toggle_off };
+    let knob = if on {
+        div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .rounded_full()
+            .bg(rgb(0xFFFFFF))
+            .ml_auto()
+    } else {
+        div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .rounded_full()
+            .bg(rgb(0xFFFFFF))
+            .mr_auto()
+    };
+    div()
+        .w(px(32.0))
+        .h(px(18.0))
         .px(px(3.0))
         .rounded_full()
         .bg(track_bg)
@@ -3655,16 +3977,16 @@ fn header_icon_btn(
         .bg(if active { p.accent_soft } else { p.icon_btn_bg })
         .border_1()
         .border_color(if active {
-            p.card_border_active
-        } else {
             p.card_border
+        } else {
+            rgba(0x00000000)
         })
         .flex()
         .items_center()
         .justify_center()
-        .text_color(if active { p.accent } else { p.text_primary })
+        .text_color(p.text_primary)
         .cursor_pointer()
-        .hover(move |s| s.bg(p.card_hover).border_color(p.card_border_active))
+        .hover(move |s| s.bg(p.nav_hover))
         .child(fluent_icon(glyph, 12.5))
 }
 
@@ -3682,13 +4004,7 @@ fn caption_button(
     } else {
         p.cap_hover
     };
-    let rest_fg = if over_photo && !p.is_dark {
-        rgb(0x1E293B)
-    } else if over_photo && p.is_dark {
-        rgb(0xF1F5F9)
-    } else {
-        p.text_primary
-    };
+    let rest_fg = p.text_primary;
     div()
         .id(id)
         .w(px(46.0))
@@ -3746,8 +4062,10 @@ fn menu_row(
     p: ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     let lead_glyph = if checked { "\u{E73E}" } else { icon_glyph };
-    let lead_color = if checked || primary {
-        p.accent
+    let lead_color = if checked {
+        p.accent_warm
+    } else if primary {
+        p.text_primary
     } else {
         p.text_secondary
     };
@@ -3770,11 +4088,11 @@ fn menu_row(
                 .gap(px(9.0))
                 .text_size(px(12.5))
                 .font_weight(if primary {
-                    FontWeight::MEDIUM
+                    FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if primary { p.accent } else { p.text_primary })
+                .text_color(p.text_primary)
                 .child(
                     div()
                         .w(px(15.0))

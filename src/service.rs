@@ -124,25 +124,44 @@ fn fetch_candidates(
         SourceMode::PalaceMuseum => fetch_palace_museum_list(dir, page),
         SourceMode::Wikimedia => fetch_wikimedia_list(dir, page),
         SourceMode::Mixed => {
-            let mut lists: Vec<Vec<RemoteWallpaper>> = Vec::new();
-            if cfg.is_source_enabled(SourceMode::Spotlight) {
-                lists.push(fetch_spotlight_list(dir, 6).unwrap_or_default());
-            }
-            if cfg.is_source_enabled(SourceMode::Bing) {
-                lists.push(fetch_bing_list(dir).unwrap_or_default());
-            }
-            if cfg.is_source_enabled(SourceMode::Wallhaven) {
-                lists.push(fetch_wallhaven_list(dir, sort, category, page).unwrap_or_default());
-            }
-            if cfg.is_source_enabled(SourceMode::Unsplash) {
-                lists.push(fetch_unsplash_list(dir, page).unwrap_or_default());
-            }
-            if cfg.is_source_enabled(SourceMode::PalaceMuseum) {
-                lists.push(fetch_palace_museum_list(dir, page).unwrap_or_default());
-            }
-            if cfg.is_source_enabled(SourceMode::Nasa) {
-                lists.push(fetch_nasa_list(dir, category, page).unwrap_or_default());
-            }
+            let candidates = [
+                SourceMode::Spotlight,
+                SourceMode::Bing,
+                SourceMode::Wallhaven,
+                SourceMode::Unsplash,
+                SourceMode::PalaceMuseum,
+                SourceMode::Nasa,
+            ];
+            let active: Vec<SourceMode> = candidates
+                .into_iter()
+                .filter(|&m| cfg.is_source_enabled(m))
+                .collect();
+            let lists: Vec<Vec<RemoteWallpaper>> = std::thread::scope(|s| {
+                let handles: Vec<_> = active
+                    .iter()
+                    .map(|&m| {
+                        s.spawn(move || match m {
+                            SourceMode::Spotlight => fetch_spotlight_list(dir, 6).unwrap_or_default(),
+                            SourceMode::Bing => fetch_bing_list(dir).unwrap_or_default(),
+                            SourceMode::Wallhaven => {
+                                fetch_wallhaven_list(dir, sort, category, page).unwrap_or_default()
+                            }
+                            SourceMode::Unsplash => fetch_unsplash_list(dir, page).unwrap_or_default(),
+                            SourceMode::PalaceMuseum => {
+                                fetch_palace_museum_list(dir, page).unwrap_or_default()
+                            }
+                            SourceMode::Nasa => {
+                                fetch_nasa_list(dir, category, page).unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
             let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
             let mut out = Vec::new();
             for i in 0..max_len {
@@ -160,7 +179,7 @@ fn fetch_candidates(
     }
 }
 
-pub fn fetch_gallery_page(
+pub fn fetch_gallery_meta(
     cfg: &AppConfig,
     source: SourceMode,
     sort: SortOrder,
@@ -180,41 +199,27 @@ pub fn fetch_gallery_page(
 
     // Limit to 24 items per waterfall batch for fast loading and low memory.
     candidates.truncate(24);
+    Ok(candidates.iter().map(remote_to_entry).collect())
+}
 
-    // Download thumbnails with a bounded 4-thread pool.
-    let items: Vec<RemoteWallpaper> = candidates;
-    let chunks: Vec<&[RemoteWallpaper]> = items.chunks((items.len() / 4).max(1)).collect();
-    std::thread::scope(|s| {
-        for chunk in chunks {
-            s.spawn(move || {
-                for item in chunk {
-                    if item.thumb_path.as_os_str().is_empty() {
-                        continue;
-                    }
-                    if item.thumb_url.is_empty() {
-                        continue;
-                    }
-                    if item.source == "Spotlight" {
-                        let _ = download_thumb_resized_atomic(
-                            &item.thumb_url,
-                            &item.thumb_path,
-                            640,
-                            360,
-                        );
-                    } else {
-                        let hdrs = thumb_referer_for(&item.thumb_url);
-                        let _ = download_thumb_atomic_with_headers(
-                            &item.thumb_url,
-                            &item.thumb_path,
-                            hdrs,
-                        );
-                    }
-                }
-            });
-        }
-    });
-
-    Ok(items.iter().map(remote_to_entry).collect())
+pub fn download_entry_thumb(entry: &WallpaperEntry) -> bool {
+    if entry.thumb_path.is_empty() || entry.thumb_url.is_empty() {
+        return false;
+    }
+    let tp = Path::new(&entry.thumb_path);
+    if tp.is_file() {
+        return false;
+    }
+    if entry.source == "Spotlight" {
+        download_thumb_resized_atomic(&entry.thumb_url, tp, 640, 360).is_ok()
+    } else {
+        download_thumb_atomic_with_headers(
+            &entry.thumb_url,
+            tp,
+            thumb_referer_for(&entry.thumb_url),
+        )
+        .is_ok()
+    }
 }
 
 pub fn ensure_full_image(entry: &WallpaperEntry) -> Result<PathBuf, String> {

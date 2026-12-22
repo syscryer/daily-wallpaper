@@ -159,6 +159,7 @@ fn main() {
 
     if once {
         let cfg = load_config();
+        net::set_proxy_mode(cfg.proxy_mode);
         let st = load_state();
         if let Err(e) = service::update_daily(&cfg, st, false) {
             eprintln!("update_daily failed: {e}");
@@ -172,6 +173,7 @@ fn main() {
     }
 
     let mut cfg = load_config();
+    net::set_proxy_mode(cfg.proxy_mode);
     cfg.autostart = wallpaper::get_autostart();
     let _ = save_config(&cfg);
     let state = load_state();
