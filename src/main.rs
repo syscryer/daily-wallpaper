@@ -12,11 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
-use gpui::point;
+use gpui::{KeyBinding, Menu, MenuItem, point};
 use gpui::{
     App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowHandle, WindowOptions, px, size,
+    WindowDecorations, WindowHandle, WindowOptions, actions, px, size,
 };
+
+actions!(
+    daily_wallpaper,
+    [QuitApp, HideApp, ReopenWindow, NextWallpaperAction]
+);
 
 use crate::config::{effective_images_dir, load_config, load_state, save_config};
 use crate::tray::{InstanceGuard, TrayCommand};
@@ -226,10 +231,58 @@ fn main() {
 
     let core_app = Arc::clone(&core);
     let slot_app = Arc::clone(&window_slot);
+    let core_reopen = Arc::clone(&core);
+    let slot_reopen = Arc::clone(&window_slot);
 
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.on_reopen(move |cx| {
+        open_main_window(Arc::clone(&core_reopen), Arc::clone(&slot_reopen), cx);
+    });
+    app.run(move |cx: &mut App| {
+            let core_act_reopen = Arc::clone(&core_app);
+            let slot_act_reopen = Arc::clone(&slot_app);
+            cx.on_action(move |_: &ReopenWindow, cx| {
+                open_main_window(Arc::clone(&core_act_reopen), Arc::clone(&slot_act_reopen), cx);
+            });
+            let core_act_next = Arc::clone(&core_app);
+            let slot_act_next = Arc::clone(&slot_app);
+            cx.on_action(move |_: &NextWallpaperAction, cx| {
+                trigger_next_bg(Arc::clone(&core_act_next), Arc::clone(&slot_act_next), cx);
+            });
+            cx.on_action(|_: &HideApp, cx| {
+                cx.hide();
+            });
+            cx.on_action(|_: &QuitApp, cx| {
+                tray::remove_tray_icon();
+                cx.quit();
+            });
+
+            #[cfg(target_os = "macos")]
+            {
+                cx.bind_keys([
+                    KeyBinding::new("cmd-q", QuitApp, None),
+                    KeyBinding::new("cmd-h", HideApp, None),
+                ]);
+                cx.set_menus(vec![
+                    Menu {
+                        name: "每日壁纸".into(),
+                        items: vec![
+                            MenuItem::action("打开主窗口", ReopenWindow),
+                            MenuItem::Separator,
+                            MenuItem::action("隐藏 每日壁纸", HideApp),
+                            MenuItem::Separator,
+                            MenuItem::action("退出 每日壁纸", QuitApp),
+                        ],
+                        disabled: false,
+                    },
+                    Menu {
+                        name: "壁纸".into(),
+                        items: vec![MenuItem::action("切换下一张壁纸", NextWallpaperAction)],
+                        disabled: false,
+                    },
+                ]);
+            }
+
             if !silent {
                 open_main_window(Arc::clone(&core_app), Arc::clone(&slot_app), cx);
             }

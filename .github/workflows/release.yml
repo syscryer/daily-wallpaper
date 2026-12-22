@@ -19,7 +19,7 @@ jobs:
           - os: windows-latest
             asset: daily-wallpaper-windows-x86_64.zip
             bin: target/release/daily-wallpaper.exe
-          - os: macos-latest
+          - os: macos-14
             asset: daily-wallpaper-macos-aarch64.tar.gz
             bin: target/release/daily-wallpaper
           - os: ubuntu-latest

@@ -29,6 +29,31 @@ const UI_FONT: &str = "PingFang SC";
 #[cfg(all(unix, not(target_os = "macos")))]
 const UI_FONT: &str = "Noto Sans CJK SC";
 
+#[cfg(target_os = "macos")]
+const SHORTCUT_DESKTOP: &str = "⌘B";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_DESKTOP: &str = "Ctrl+B";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_LOCK: &str = "⌘L";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_LOCK: &str = "Ctrl+L";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_FAV: &str = "⌘S";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_FAV: &str = "Ctrl+S";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_DISLIKE: &str = "⌫";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_DISLIKE: &str = "Backspace";
+
+#[cfg(target_os = "macos")]
+const SHORTCUT_SETTINGS: &str = "⌘,";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_SETTINGS: &str = "Ctrl+,";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Preview,
@@ -1086,12 +1111,33 @@ impl WallpaperView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         match (primary, key) {
+            (true, "w") | (true, "W") if cfg!(target_os = "macos") => {
+                if self.config.close_to_tray {
+                    window.remove_window();
+                } else {
+                    tray::remove_tray_icon();
+                    cx.quit();
+                }
+            }
+            (true, "m") | (true, "M") if cfg!(target_os = "macos") => {
+                window.minimize_window();
+            }
+            (true, ",") => {
+                self.context_menu = None;
+                if self.active_page == ActivePage::Settings {
+                    self.active_page = ActivePage::Preview;
+                } else {
+                    self.refresh_cache_stats();
+                    self.active_page = ActivePage::Settings;
+                }
+                cx.notify();
+            }
             (true, "b") | (true, "B") => {
                 self.action_apply_preview_to_desktop(self.selected_monitor, cx);
             }
@@ -1142,7 +1188,13 @@ impl WallpaperView {
         }
     }
 
-    fn render_sidebar(&self, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_sidebar(
+        &self,
+        p: ThemePalette,
+        is_fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mac_traffic = cfg!(target_os = "macos") && !is_fullscreen;
         let in_settings = self.active_page == ActivePage::Settings;
         let in_waterfall = self.active_page == ActivePage::Waterfall;
         let cur_img_dir = effective_images_dir(&self.config);
@@ -1341,7 +1393,7 @@ impl WallpaperView {
             })),
         );
 
-        div()
+        let mut sidebar = div()
             .w(px(300.0))
             .h_full()
             .flex_shrink_0()
@@ -1349,11 +1401,21 @@ impl WallpaperView {
             .border_r_1()
             .border_color(p.sidebar_border)
             .px(px(14.0))
-            .pt(px(if cfg!(target_os = "macos") { 36.0 } else { 14.0 }))
+            .pt(px(if mac_traffic { 0.0 } else { 14.0 }))
             .pb(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(8.0));
+        if mac_traffic {
+            sidebar = sidebar.child(
+                div()
+                    .h(px(38.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag),
+            );
+        }
+        sidebar
             // Header + Hitokoto quote
             .child(
                 div()
@@ -1550,8 +1612,10 @@ impl WallpaperView {
         p: ThemePalette,
         viewport_w: Pixels,
         is_maximized: bool,
+        is_fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let mac_traffic = cfg!(target_os = "macos") && !is_fullscreen;
         let filter = self.gallery_filter;
         let (title_text, supports_sort, supports_cat, supports_more) = match filter {
             GalleryFilter::Online(src) => (
@@ -1574,7 +1638,11 @@ impl WallpaperView {
             .border_color(p.divider)
             .flex()
             .items_center()
-            .pl(px(12.0))
+            .pl(px(if mac_traffic && self.sidebar_collapsed {
+                82.0
+            } else {
+                12.0
+            }))
             .gap(px(8.0));
 
         if self.sidebar_collapsed {
@@ -2071,8 +2139,10 @@ impl WallpaperView {
         &self,
         p: ThemePalette,
         is_maximized: bool,
+        is_fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let mac_traffic = cfg!(target_os = "macos") && !is_fullscreen;
         let img_dir = effective_images_dir(&self.config);
         let img_dir_str = img_dir.to_string_lossy().to_string();
         let is_custom_dir = !self.config.storage_dir.trim().is_empty();
@@ -2090,7 +2160,11 @@ impl WallpaperView {
             .border_color(p.divider)
             .flex()
             .items_center()
-            .pl(px(10.0))
+            .pl(px(if mac_traffic && self.sidebar_collapsed {
+                82.0
+            } else {
+                10.0
+            }))
             .gap(px(6.0));
 
         if self.sidebar_collapsed {
@@ -2274,7 +2348,11 @@ impl WallpaperView {
                             .child(settings_row(
                                 "\u{E7E7}",
                                 "关闭窗口后继续在后台运行",
-                                "常驻系统托盘，关窗释放显存".to_string(),
+                                if cfg!(target_os = "macos") {
+                                    "关闭窗口后驻留程序坞，点击图标可重新打开".to_string()
+                                } else {
+                                    "常驻系统托盘，关窗释放显存".to_string()
+                                },
                                 div()
                                     .id("set-close-tray")
                                     .cursor_pointer()
@@ -2775,13 +2853,15 @@ impl WallpaperView {
                     .child(settings_section_title("快捷键速查", p))
                     .child(
                         settings_group_card(p)
-                            .child(shortcut_row("Ctrl + B", "设为桌面背景", p))
+                            .child(shortcut_row(SHORTCUT_DESKTOP, "设为桌面背景", p))
                             .child(settings_divider(p))
-                            .child(shortcut_row("Ctrl + L", "设为锁屏界面", p))
+                            .child(shortcut_row(SHORTCUT_LOCK, "设为锁屏界面", p))
                             .child(settings_divider(p))
-                            .child(shortcut_row("Ctrl + S", "收藏 / 取消收藏", p))
+                            .child(shortcut_row(SHORTCUT_FAV, "收藏 / 取消收藏", p))
                             .child(settings_divider(p))
-                            .child(shortcut_row("Backspace", "标记为不喜欢并切下一张", p))
+                            .child(shortcut_row(SHORTCUT_DISLIKE, "标记为不喜欢并切下一张", p))
+                            .child(settings_divider(p))
+                            .child(shortcut_row(SHORTCUT_SETTINGS, "打开 / 关闭设置", p))
                             .child(settings_divider(p))
                             .child(shortcut_row("G", "切换瀑布流 / 大图预览", p))
                             .child(settings_divider(p))
@@ -2855,8 +2935,10 @@ impl WallpaperView {
         &self,
         p: ThemePalette,
         is_maximized: bool,
+        is_fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let mac_traffic = cfg!(target_os = "macos") && !is_fullscreen;
         let preview_entry = self.preview_entry().cloned();
         let preview_path = self.preview_path();
         let preview_file_str = preview_entry
@@ -3000,9 +3082,13 @@ impl WallpaperView {
             .top_0()
             .left_0()
             .right_0()
-            .h(px(32.0))
+            .h(px(if cfg!(target_os = "macos") {
+                40.0
+            } else {
+                32.0
+            }))
             .flex()
-            .items_start();
+            .items_center();
 
         if self.sidebar_collapsed {
             top_overlay = top_overlay.child(
@@ -3010,8 +3096,8 @@ impl WallpaperView {
                     .id("btn-expand-sidebar")
                     .w(px(32.0))
                     .h(px(32.0))
-                    .ml(px(8.0))
-                    .mt(px(6.0))
+                    .ml(px(if mac_traffic { 82.0 } else { 8.0 }))
+                    .mt(px(if cfg!(target_os = "macos") { 0.0 } else { 6.0 }))
                     .rounded(px(6.0))
                     .bg(p.glass_bg)
                     .border_1()
@@ -3176,6 +3262,7 @@ impl Render for WallpaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let is_maximized = window.is_maximized();
+        let is_fullscreen = window.is_fullscreen();
         let viewport = window.viewport_size();
         let in_preview = self.active_page == ActivePage::Preview;
         let is_per_mon = self.config.multi_monitor == MultiMonitorMode::PerMonitor;
@@ -3185,12 +3272,14 @@ impl Render for WallpaperView {
         let preview_entry = self.preview_entry().cloned();
 
         let right_content = match self.active_page {
-            ActivePage::Preview => self.render_preview_view(p, is_maximized, cx).into_any_element(),
+            ActivePage::Preview => self
+                .render_preview_view(p, is_maximized, is_fullscreen, cx)
+                .into_any_element(),
             ActivePage::Waterfall => self
-                .render_waterfall_view(p, viewport.width, is_maximized, cx)
+                .render_waterfall_view(p, viewport.width, is_maximized, is_fullscreen, cx)
                 .into_any_element(),
             ActivePage::Settings => self
-                .render_settings_view(p, is_maximized, cx)
+                .render_settings_view(p, is_maximized, is_fullscreen, cx)
                 .into_any_element(),
         };
 
@@ -3205,7 +3294,7 @@ impl Render for WallpaperView {
             .flex_row()
             .font_family(UI_FONT);
         if !self.sidebar_collapsed {
-            root = root.child(self.render_sidebar(p, cx));
+            root = root.child(self.render_sidebar(p, is_fullscreen, cx));
         }
         root = root.child(right_content);
 
@@ -3334,7 +3423,7 @@ impl Render for WallpaperView {
                             "ctx-apply-one",
                             "\u{E7F4}",
                             format!("设为当前屏背景 (屏 {})", cur_slot + 1),
-                            "Ctrl+B",
+                            SHORTCUT_DESKTOP,
                             false,
                             true,
                             p,
@@ -3365,7 +3454,7 @@ impl Render for WallpaperView {
                         "ctx-apply-bg",
                         "\u{E7F4}",
                         "设为桌面背景".to_string(),
-                        "Ctrl+B",
+                        SHORTCUT_DESKTOP,
                         false,
                         true,
                         p,
@@ -3383,7 +3472,7 @@ impl Render for WallpaperView {
                         "ctx-lock",
                         "\u{E72E}",
                         "设为锁屏界面".to_string(),
-                        "Ctrl+L",
+                        SHORTCUT_LOCK,
                         false,
                         false,
                         p,
@@ -3404,7 +3493,7 @@ impl Render for WallpaperView {
                         } else {
                             "添加到收藏夹".to_string()
                         },
-                        "Ctrl+S",
+                        SHORTCUT_FAV,
                         false,
                         false,
                         p,
@@ -3421,7 +3510,7 @@ impl Render for WallpaperView {
                         "ctx-dislike",
                         "\u{E711}",
                         "标记为不喜欢".to_string(),
-                        "Backspace",
+                        SHORTCUT_DISLIKE,
                         false,
                         false,
                         p,

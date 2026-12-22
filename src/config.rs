@@ -254,7 +254,7 @@ impl Default for AppConfig {
             auto_daily: true,
             lock_auto: false,
             autostart: false,
-            close_to_tray: cfg!(target_os = "windows"),
+            close_to_tray: cfg!(any(target_os = "windows", target_os = "macos")),
             check_interval_mins: 30,
             retention_days: 14,
             storage_dir: String::new(),
