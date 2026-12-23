@@ -2873,7 +2873,10 @@ impl WallpaperView {
                             .child(settings_row(
                                 "\u{E946}",
                                 "每日壁纸",
-                                "v0.2.0 · 10 大精选图源 · 无广告纯净体验 · 参考拾光与 Arke".to_string(),
+                                format!(
+                                    "v{} · 10 大精选图源 · 无广告纯净体验 · 参考拾光与 Arke",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
                                 div(),
                                 p,
                             ))

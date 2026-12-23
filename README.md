@@ -38,6 +38,20 @@
   - 滚轮 / 方向键：大图预览中上下切换（与桌面解耦，右键菜单设置桌面/锁屏）
   - `Esc`：关闭右键菜单 / 返回预览
 
+## 下载与安装
+
+前往 [Releases 页面](https://github.com/syscryer/daily-wallpaper/releases) 下载对应平台的预编译安装包：
+
+- **Windows (x86_64)**：下载 `daily-wallpaper-windows-x86_64.zip`，解压后直接运行 `daily-wallpaper.exe`。
+- **macOS (Apple Silicon arm64)**：下载 `daily-wallpaper-macos-aarch64.dmg`，双击打开后将 **`DailyWallpaper.app`** 拖入 `Applications` 即可。
+  - 由于开源构建未做 Apple 开发者公证，**首次打开**如遇 Gatekeeper 提示「无法验证是否包含恶意软件」：
+    1. 点击弹窗中的 **「完成」**（不要点「移到废纸篓」），然后到 **系统设置 → 隐私与安全 → 仍要打开**；
+    2. 或在终端执行一行命令清除隔离标记：
+       ```bash
+       xattr -dr com.apple.quarantine /Applications/DailyWallpaper.app
+       ```
+- **Linux (x86_64)**：下载 `daily-wallpaper-linux-x86_64.tar.gz`，解压后运行 `./daily-wallpaper`。
+
 ## 构建与运行
 
 ### 环境要求

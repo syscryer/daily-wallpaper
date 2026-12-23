@@ -20,7 +20,7 @@ jobs:
             asset: daily-wallpaper-windows-x86_64.zip
             bin: target/release/daily-wallpaper.exe
           - os: macos-15
-            asset: daily-wallpaper-macos-aarch64.tar.gz
+            asset: daily-wallpaper-macos-aarch64.dmg
             bin: target/release/daily-wallpaper
           - os: ubuntu-latest
             asset: daily-wallpaper-linux-x86_64.tar.gz
@@ -64,8 +64,76 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path "${{ matrix.bin }}", "README.md", "LICENSE" -DestinationPath "${{ matrix.asset }}"
 
-      - name: Package (macOS / Linux)
-        if: runner.os != 'Windows'
+      - name: Package (macOS .app + .dmg)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then
+            VERSION="0.2.1"
+          fi
+
+          APP_DIR="DailyWallpaper.app"
+          rm -rf "$APP_DIR" AppIcon.iconset dmg-stage "${{ matrix.asset }}"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" AppIcon.iconset
+
+          cp "${{ matrix.bin }}" "$APP_DIR/Contents/MacOS/daily-wallpaper"
+          chmod +x "$APP_DIR/Contents/MacOS/daily-wallpaper"
+
+          sips -z 16 16   assets/app.png --out AppIcon.iconset/icon_16x16.png
+          sips -z 32 32   assets/app.png --out AppIcon.iconset/icon_16x16@2x.png
+          sips -z 32 32   assets/app.png --out AppIcon.iconset/icon_32x32.png
+          sips -z 64 64   assets/app.png --out AppIcon.iconset/icon_32x32@2x.png
+          sips -z 128 128 assets/app.png --out AppIcon.iconset/icon_128x128.png
+          sips -z 256 256 assets/app.png --out AppIcon.iconset/icon_128x128@2x.png
+          sips -z 256 256 assets/app.png --out AppIcon.iconset/icon_256x256.png
+          sips -z 512 512 assets/app.png --out AppIcon.iconset/icon_256x256@2x.png
+          sips -z 512 512   assets/app.png --out AppIcon.iconset/icon_512x512.png
+          sips -z 1024 1024 assets/app.png --out AppIcon.iconset/icon_512x512@2x.png
+          iconutil -c icns AppIcon.iconset -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>DailyWallpaper</string>
+            <key>CFBundleDisplayName</key>
+            <string>每日壁纸</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.syscryer.daily-wallpaper</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>daily-wallpaper</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSAppleEventsUsageDescription</key>
+            <string>每日壁纸需要控制“系统事件”以更换桌面壁纸。</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP_DIR"
+
+          mkdir -p dmg-stage
+          cp -R "$APP_DIR" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          cp README.md LICENSE dmg-stage/
+
+          hdiutil create -volname "DailyWallpaper" -srcfolder dmg-stage -ov -format UDZO "${{ matrix.asset }}"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         run: |
           mkdir -p dist
           cp target/release/daily-wallpaper README.md LICENSE dist/
