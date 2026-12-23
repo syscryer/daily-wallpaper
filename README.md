@@ -2,6 +2,16 @@
 
 轻量级跨平台 **4K 桌面与锁屏壁纸管理工具**，基于 **Rust + GPUI 0.3.0** 构建，支持 **Windows / macOS / Linux**，无广告、零遥测，暖中性通透画廊界面。
 
+![每日壁纸预览](docs/screenshots/preview-light.jpg)
+
+## 界面预览
+
+| 大图预览与磨砂右键菜单（浅色） | 多源瀑布流图库 |
+| :---: | :---: |
+| ![大图预览与磨砂右键菜单](docs/screenshots/preview-light.jpg) | ![多源瀑布流图库](docs/screenshots/waterfall.jpg) |
+| **分类设置与网络代理** | **深色主题** |
+| ![分类设置与网络代理](docs/screenshots/settings.jpg) | ![深色主题](docs/screenshots/preview-dark.jpg) |
+
 ## 平台支持
 
 | 平台 | 窗口材质 | 桌面壁纸 | 多屏独立 | 锁屏 | 开机自启 | 网络栈 |
